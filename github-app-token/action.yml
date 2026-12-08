@@ -1,0 +1,133 @@
+name: GitHub App Token
+description: Exchange GitHub App credentials for a short-lived installation access token
+
+inputs:
+  client_id:
+    description: "Client ID of the GitHub App, used as the issuer of the app JWT (the numeric App ID also works)"
+    required: true
+  private_key:
+    description: "Private key of the GitHub App in PEM format (PKCS#1 or PKCS#8)"
+    required: true
+  installation_id:
+    description: "ID of the GitHub App installation to issue the token for"
+    required: true
+  repositories:
+    description: "Comma or whitespace separated repository names (without owner) to restrict the token to. Defaults to every repository the installation can access"
+    required: false
+    default: ""
+  permissions:
+    description: 'JSON object of permissions to restrict the token to, e.g. {"contents":"read","pull_requests":"write"}. Defaults to every permission granted to the installation'
+    required: false
+    default: ""
+  export_variable:
+    description: "Name of the environment variable to populate with the token for subsequent steps. Set to an empty string to skip exporting"
+    required: false
+    default: "GITHUB_TOKEN"
+  github_api_url:
+    description: "Base URL of the GitHub REST API"
+    required: false
+    default: ${{ github.api_url }}
+
+outputs:
+  token:
+    description: "Installation access token"
+    value: ${{ steps.exchange.outputs.token }}
+  expires_at:
+    description: "ISO 8601 timestamp at which the token expires (one hour after issuance)"
+    value: ${{ steps.exchange.outputs.expires_at }}
+
+runs:
+  using: composite
+  steps:
+    - id: exchange
+      uses: actions/github-script@v9
+      env:
+        # Inputs are passed via the environment instead of being interpolated
+        # into the script, so a multi-line PEM cannot break or inject into it.
+        INPUT_CLIENT_ID: ${{ inputs.client_id }}
+        INPUT_PRIVATE_KEY: ${{ inputs.private_key }}
+        INPUT_INSTALLATION_ID: ${{ inputs.installation_id }}
+        INPUT_REPOSITORIES: ${{ inputs.repositories }}
+        INPUT_PERMISSIONS: ${{ inputs.permissions }}
+        INPUT_EXPORT_VARIABLE: ${{ inputs.export_variable }}
+        INPUT_GITHUB_API_URL: ${{ inputs.github_api_url }}
+      with:
+        script: |
+          const { createPrivateKey, createSign } = require('crypto');
+          const fail = (message) => core.setFailed(`${new Date().toISOString()} \x1b[1m\x1b[31m❌ ${message}\x1b[0m`);
+
+          const clientId = process.env.INPUT_CLIENT_ID.trim();
+          const installationId = process.env.INPUT_INSTALLATION_ID.trim();
+          const apiUrl = process.env.INPUT_GITHUB_API_URL.replace(/\/+$/, '');
+          const exportVariable = process.env.INPUT_EXPORT_VARIABLE.trim();
+          if (!clientId) {
+            return fail('Missing client_id');
+          }
+          if (!/^\d+$/.test(installationId)) {
+            return fail(`installation_id must be numeric, got: ${installationId}`);
+          }
+
+          // Narrowing parameters for the issued token, both optional
+          const body = {};
+          const repositories = process.env.INPUT_REPOSITORIES.split(/[\s,]+/).filter(Boolean);
+          if (repositories.length > 0) {
+            body.repositories = repositories.map((name) => name.split('/').pop());
+          }
+          if (process.env.INPUT_PERMISSIONS.trim()) {
+            try {
+              body.permissions = JSON.parse(process.env.INPUT_PERMISSIONS);
+            } catch (error) {
+              return fail(`permissions is not valid JSON: ${error.message}`);
+            }
+          }
+
+          // Sign a short-lived app JWT (RS256) to authenticate as the GitHub App
+          let jwt;
+          try {
+            // Secrets stored on a single line carry literal "\n" sequences
+            const privateKey = createPrivateKey(process.env.INPUT_PRIVATE_KEY.replace(/\\n/g, '\n').trim());
+            const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+            const now = Math.floor(Date.now() / 1000);
+            const unsigned = [
+              encode({ alg: 'RS256', typ: 'JWT' }),
+              // Backdated to tolerate clock drift; GitHub rejects exp more than 10 minutes ahead
+              encode({ iat: now - 60, exp: now + 540, iss: clientId }),
+            ].join('.');
+            jwt = `${unsigned}.${createSign('RSA-SHA256').update(unsigned).sign(privateKey, 'base64url')}`;
+          } catch (error) {
+            return fail(`Unable to sign app JWT with the supplied private_key, error: ${error.message}`);
+          }
+          core.setSecret(jwt);
+
+          // Exchange the app JWT for an installation access token
+          const response = await fetch(`${apiUrl}/app/installations/${installationId}/access_tokens`, {
+            method: 'POST',
+            headers: {
+              'Accept': 'application/vnd.github+json',
+              'Authorization': `Bearer ${jwt}`,
+              'Content-Type': 'application/json',
+              'User-Agent': 'hkust-contrib/actions',
+              'X-GitHub-Api-Version': '2022-11-28'
+            },
+            body: JSON.stringify(body)
+          });
+          if (response.status !== 201) {
+            const message = await response.text();
+            return fail(`Unable to obtain installation access token for installation ${installationId}, error: ${response.status} ${message}`);
+          }
+          const { token, expires_at, permissions, repository_selection } = await response.json();
+          core.setSecret(token);
+          core.setOutput('token', token);
+          core.setOutput('expires_at', expires_at);
+          core.info(`${new Date().toISOString()} \x1b[1m\x1b[32m✅ Installation access token issued for installation:\x1b[0m ${installationId}`);
+          core.info(`${new Date().toISOString()} ➡️ Repositories: \x1b[1m${repositories.length > 0 ? repositories.join(', ') : repository_selection}\x1b[0m`);
+          core.info(`${new Date().toISOString()} ➡️ Permissions: \x1b[1m${Object.entries(permissions ?? {}).map(([name, level]) => `${name}:${level}`).join(', ')}\x1b[0m`);
+          core.info(`${new Date().toISOString()} ➡️ Expires at: \x1b[1m${expires_at}\x1b[0m`);
+          if (exportVariable) {
+            core.exportVariable(exportVariable, token);
+            core.info(`${new Date().toISOString()} ➡️ Populated environment variable: \x1b[1m${exportVariable}\x1b[0m`);
+          }
+
+branding:
+  icon: "key"
+  color: "gray-dark"
